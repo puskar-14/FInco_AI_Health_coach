@@ -3,11 +3,10 @@ import {
   BrainCircuit,
   CheckCircle2,
   Database,
-  Plus,
+  Download,
   QrCode,
   RefreshCw,
   Shield,
-  Tag,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -17,8 +16,6 @@ import { formatMoney } from '../utils/format';
 export default function AdminConsole({ currency = '$', onGlobalChange }) {
   const [overview, setOverview] = useState(null);
   const [mlStatus, setMlStatus] = useState(null);
-  const [categories, setCategories] = useState([]);
-  const [adminTxs, setAdminTxs] = useState([]);
   const [goalPayments, setGoalPayments] = useState({ counts: {}, items: [] });
   const [paymentFilter, setPaymentFilter] = useState('pending');
   const [reviewNotes, setReviewNotes] = useState({});
@@ -27,26 +24,18 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
   const [retraining, setRetraining] = useState(false);
   const [threshold, setThreshold] = useState(0.42);
   const [retrainMessage, setRetrainMessage] = useState('');
-
-  const [newCatName, setNewCatName] = useState('');
-  const [newCatKeywords, setNewCatKeywords] = useState('');
-  const [newCatEssential, setNewCatEssential] = useState(false);
-  const [newCatColor, setNewCatColor] = useState('#5367FF');
+  const [backingUpDb, setBackingUpDb] = useState(false);
 
   async function loadAdminData() {
     setLoading(true);
     try {
-      const [ov, ml, cats, txs, gp] = await Promise.all([
+      const [ov, ml, gp] = await Promise.all([
         api.getAdminOverview(),
         api.getMlStatus(),
-        api.getCategories(),
-        api.getAdminTransactions({ sort_order: 'desc' }),
         api.getAdminGoalPayments('all').catch(() => ({ counts: {}, items: [] })),
       ]);
       setOverview(ov);
       setMlStatus(ml);
-      setCategories(cats);
-      setAdminTxs(txs.items || []);
       setGoalPayments(gp);
       if (ml?.current_model?.confidence_threshold) {
         setThreshold(ml.current_model.confidence_threshold);
@@ -78,21 +67,6 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
     } finally {
       setRetraining(false);
     }
-  }
-
-  async function handleAddCategory(e) {
-    e.preventDefault();
-    if (!newCatName.trim()) return;
-    await api.createCategory({
-      name: newCatName.trim(),
-      keywords: newCatKeywords.trim(),
-      is_essential: newCatEssential,
-      color: newCatColor,
-    });
-    setNewCatName('');
-    setNewCatKeywords('');
-    await loadAdminData();
-    if (onGlobalChange) await onGlobalChange();
   }
 
   async function handleToggleRole(u) {
@@ -131,10 +105,40 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
   const stats = overview?.stats || {};
   const model = mlStatus?.current_model || {};
 
+  async function handleDownloadDbBackup() {
+    setBackingUpDb(true);
+    try {
+      await api.downloadProtectedFile('/admin/backup/database', 'finco_db_backup.db');
+    } finally {
+      setBackingUpDb(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
+      <div className="fin-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-bold text-[#111827] dark:text-white flex items-center gap-2">
+            <Shield className="w-4 h-4 text-[#5367FF]" />
+            System Administration &amp; Disaster Recovery
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Create an online SQLite hot backup (.db) anytime before maintenance or updates.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleDownloadDbBackup}
+          disabled={backingUpDb}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold transition disabled:opacity-50"
+        >
+          <Download className="w-3.5 h-3.5" />
+          {backingUpDb ? 'Creating Backup...' : 'Download DB Backup (.db)'}
+        </button>
+      </div>
+
       {/* Admin KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="fin-card p-4">
           <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between font-medium">
             <span>Registered Users</span>
@@ -142,6 +146,15 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
           </div>
           <div className="text-2xl font-extrabold text-[#111827] dark:text-white tabular-nums mt-1">
             {stats.total_users ?? 0}
+          </div>
+        </div>
+        <div className="fin-card p-4">
+          <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between font-medium">
+            <span>Pending UPI Reviews</span>
+            <QrCode className="w-4 h-4 text-amber-500" />
+          </div>
+          <div className="text-2xl font-extrabold text-amber-500 tabular-nums mt-1">
+            {goalPayments.counts?.pending ?? 0}
           </div>
         </div>
         <div className="fin-card p-4">
@@ -155,26 +168,10 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
         </div>
         <div className="fin-card p-4">
           <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-            Global Categorised
+            ML Model Accuracy
           </div>
           <div className="text-2xl font-extrabold text-[#00B386] tabular-nums mt-1">
-            {stats.total_categorised ?? 0}
-          </div>
-        </div>
-        <div className="fin-card p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-            Global Uncategorised
-          </div>
-          <div className="text-2xl font-extrabold text-amber-500 tabular-nums mt-1">
-            {stats.total_uncategorised ?? 0}
-          </div>
-        </div>
-        <div className="fin-card p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-            Avg User AI Score
-          </div>
-          <div className="text-2xl font-extrabold text-[#5367FF] tabular-nums mt-1">
-            {stats.average_ai_score ?? 0} / 100
+            {((model.accuracy || 0) * 100).toFixed(1)}%
           </div>
         </div>
       </div>
@@ -369,87 +366,11 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
         )}
       </div>
 
-      {/* Category & Keyword Rules */}
-      <div className="fin-card p-6 space-y-4">
-        <h3 className="text-base font-bold text-[#111827] dark:text-white flex items-center gap-2">
-          <Tag className="w-4 h-4 text-[#5367FF]" />
-          Category Definitions &amp; ML Keywords
-        </h3>
-
-        <form onSubmit={handleAddCategory} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
-          <input
-            type="text"
-            required
-            placeholder="New Category (e.g. Pets)"
-            value={newCatName}
-            onChange={(e) => setNewCatName(e.target.value)}
-            className="px-3 py-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#1E293B] text-xs text-[#111827] dark:text-white"
-          />
-          <input
-            type="text"
-            placeholder="Keywords (comma-separated)"
-            value={newCatKeywords}
-            onChange={(e) => setNewCatKeywords(e.target.value)}
-            className="sm:col-span-2 px-3 py-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#1E293B] text-xs text-[#111827] dark:text-white"
-          />
-          <label className="flex items-center gap-2 px-3 py-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E2E8F0] dark:border-[#1E293B] text-xs text-slate-600 dark:text-slate-300 font-medium">
-            <input
-              type="checkbox"
-              checked={newCatEssential}
-              onChange={(e) => setNewCatEssential(e.target.checked)}
-              className="accent-[#00B386]"
-            />
-            Essential
-            <input
-              type="color"
-              value={newCatColor}
-              onChange={(e) => setNewCatColor(e.target.value)}
-              className="ml-auto w-6 h-6 bg-transparent border-0 cursor-pointer"
-            />
-          </label>
-          <button
-            type="submit"
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#5367FF] hover:bg-indigo-600 text-white font-bold text-xs transition"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Category
-          </button>
-        </form>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {categories.map((cat) => (
-            <div key={cat.id} className="fin-subcard p-3.5 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 font-bold text-xs text-[#111827] dark:text-white">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full"
-                    style={{ backgroundColor: cat.color }}
-                  />
-                  {cat.name}
-                </div>
-                <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
-                    cat.is_essential
-                      ? 'bg-[#E5F8F3] text-[#009E76] dark:bg-[#00B386]/15 dark:text-[#00D09C]'
-                      : 'bg-slate-200/70 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                  }`}
-                >
-                  {cat.is_essential ? 'Essential' : 'Discretionary'}
-                </span>
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate" title={cat.keywords}>
-                Keywords: {cat.keywords || '—'}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* User Management Table */}
+      {/* User Access Control */}
       <div className="fin-card p-6 space-y-4">
         <h3 className="text-base font-bold text-[#111827] dark:text-white flex items-center gap-2">
           <Shield className="w-4 h-4 text-[#00B386]" />
-          Users &amp; Financial Overview
+          User Access Control
         </h3>
 
         <div className="overflow-x-auto">
@@ -458,9 +379,7 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
               <tr className="border-b border-[#E5E9F0] dark:border-[#1E293B] text-[11px] uppercase text-slate-500 dark:text-slate-400 font-semibold">
                 <th className="py-2.5 px-3">User</th>
                 <th className="py-2.5 px-3">Role</th>
-                <th className="py-2.5 px-3">Categorised / Uncategorised</th>
-                <th className="py-2.5 px-3">Monthly Savings</th>
-                <th className="py-2.5 px-3">AI Score</th>
+                <th className="py-2.5 px-3">Status</th>
                 <th className="py-2.5 px-3 text-right">Actions</th>
               </tr>
             </thead>
@@ -482,15 +401,16 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
                       {u.role}
                     </span>
                   </td>
-                  <td className="py-2.5 px-3 tabular-nums">
-                    <span className="text-[#00B386] font-bold">{u.categorised_count}</span> /{' '}
-                    <span className="text-amber-500 font-bold">{u.uncategorised_count}</span>
-                  </td>
-                  <td className="py-2.5 px-3 font-bold text-[#111827] dark:text-white tabular-nums">
-                    {formatMoney(u.monthly_savings || 0, currency)}
-                  </td>
-                  <td className="py-2.5 px-3 font-bold text-[#111827] dark:text-white tabular-nums">
-                    {u.ai_score} ({u.ai_grade})
+                  <td className="py-2.5 px-3">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                        u.is_active
+                          ? 'bg-[#E5F8F3] text-[#009E76] dark:bg-[#00B386]/15 dark:text-[#00D09C]'
+                          : 'bg-rose-50 text-[#EB5B3C] dark:bg-rose-500/15'
+                      }`}
+                    >
+                      {u.is_active ? 'Active' : 'Disabled'}
+                    </span>
                   </td>
                   <td className="py-2.5 px-3 text-right space-x-2">
                     <button
@@ -511,57 +431,6 @@ export default function AdminConsole({ currency = '$', onGlobalChange }) {
                     >
                       {u.is_active ? 'Disable' : 'Enable'}
                     </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* System-wide Recent Transactions Audit */}
-      <div className="fin-card p-6 space-y-3">
-        <h3 className="text-base font-bold text-[#111827] dark:text-white">
-          System-Wide Transactions Audit ({adminTxs.length})
-        </h3>
-        <div className="overflow-x-auto max-h-72 overflow-y-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 bg-[#F8FAFC] dark:bg-[#0E141F]">
-              <tr className="border-b border-[#E5E9F0] dark:border-[#1E293B] text-[11px] uppercase text-slate-500 dark:text-slate-400 font-semibold">
-                <th className="py-2 px-3">Date &amp; Time</th>
-                <th className="py-2 px-3">User</th>
-                <th className="py-2 px-3">Description</th>
-                <th className="py-2 px-3 text-right">Amount</th>
-                <th className="py-2 px-3">Status</th>
-                <th className="py-2 px-3">Category</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#F1F5F9] dark:divide-[#1E293B]">
-              {adminTxs.slice(0, 50).map((t) => (
-                <tr key={t.id}>
-                  <td className="py-2 px-3 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                    {t.tx_date} {t.tx_time || ''}
-                  </td>
-                  <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{t.user_email}</td>
-                  <td className="py-2 px-3 font-medium text-[#111827] dark:text-white">
-                    {t.description}
-                  </td>
-                  <td className="py-2 px-3 text-right font-bold tabular-nums">
-                    {formatMoney(t.amount, currency, true)}
-                  </td>
-                  <td className="py-2 px-3">
-                    <span
-                      className={
-                        t.group_status === 'categorised'
-                          ? 'text-[#00B386] font-semibold'
-                          : 'text-amber-500 font-semibold'
-                      }
-                    >
-                      {t.group_status}
-                    </span>
-                  </td>
-                  <td className="py-2 px-3 text-[#111827] dark:text-slate-200">
-                    {t.category || 'Uncategorised'}
                   </td>
                 </tr>
               ))}

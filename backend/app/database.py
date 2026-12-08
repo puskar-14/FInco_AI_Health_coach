@@ -57,6 +57,8 @@ class User(Base):
     existing_monthly_emi = Column(Float, default=0.0, nullable=False)
     savings_upi_id = Column(String(120), default="", nullable=False)
     savings_upi_name = Column(String(120), default="", nullable=False)
+    token_version = Column(Integer, default=1, nullable=False)
+    recovery_code_hash = Column(String(255), default="", nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
@@ -280,6 +282,17 @@ class ChatMessage(Base):
     user = relationship("User", back_populates="chat_messages")
 
 
+class TransactionBackupSnapshot(Base):
+    __tablename__ = "transaction_backup_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    reason = Column(String(60), default="manual_reset", nullable=False)
+    row_count = Column(Integer, default=0, nullable=False)
+    payload_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -300,6 +313,8 @@ def init_db():
         _ensure_column(conn, "transactions", "tx_time", "VARCHAR(12) NOT NULL DEFAULT ''")
         _ensure_column(conn, "users", "savings_upi_id", "VARCHAR(120) NOT NULL DEFAULT ''")
         _ensure_column(conn, "users", "savings_upi_name", "VARCHAR(120) NOT NULL DEFAULT ''")
+        _ensure_column(conn, "users", "token_version", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "users", "recovery_code_hash", "VARCHAR(255) NOT NULL DEFAULT ''")
         _ensure_column(conn, "savings_goals", "payment_provider", "VARCHAR(30) NOT NULL DEFAULT 'local'")
         _ensure_column(conn, "savings_goals", "gateway_plan_id", "VARCHAR(80)")
         _ensure_column(conn, "savings_goals", "gateway_subscription_id", "VARCHAR(80)")

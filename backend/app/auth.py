@@ -42,12 +42,19 @@ def verify_password(plain_password: str, stored_hash: str) -> bool:
         return False
 
 
+def generate_recovery_code() -> str:
+    """Generate a readable 12-hex-character account recovery key."""
+    raw = secrets.token_hex(6).upper()
+    return f"FINCO-{raw[:4]}-{raw[4:8]}-{raw[8:12]}"
+
+
 def create_access_token(user: User) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user.id),
         "email": user.email,
         "role": user.role,
+        "tv": int(getattr(user, "token_version", 1) or 1),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)).timestamp()),
     }
@@ -67,6 +74,7 @@ def get_current_user(
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         user_id = int(payload.get("sub", 0))
+        token_tv = int(payload.get("tv", 1))
     except (jwt.PyJWTError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -77,6 +85,12 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found or inactive",
+        )
+    user_tv = int(getattr(user, "token_version", 1) or 1)
+    if token_tv != user_tv:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session revoked. Please sign in again.",
         )
     return user
 

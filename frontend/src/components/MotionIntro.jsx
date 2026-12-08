@@ -9,8 +9,9 @@ import {
   Target,
   TrendingUp,
 } from 'lucide-react';
+import { formatMoney } from '../utils/format';
 
-const TOTAL_DURATION_MS = 10600;
+const TOTAL_DURATION_MS = 8000;
 
 const INTRO_PALETTES = {
   dark: {
@@ -201,13 +202,23 @@ function FincoBrandMark({ palette, sizeClass = 'w-9 h-9' }) {
   );
 }
 
-export default function MotionIntro({ onComplete, theme = 'light' }) {
+export default function MotionIntro({
+  onComplete,
+  theme = 'light',
+  mode = 'startup', // 'startup' | 'summary'
+  dashboard = null,
+  goalsData = null,
+  user = null,
+  currency = '$',
+}) {
   // Inverted contrast: dark app theme -> light studio intro; light app theme -> dark sovereign intro
   const palette = theme === 'dark' ? INTRO_PALETTES.light : INTRO_PALETTES.dark;
+  const isSummary = mode === 'summary';
   const canvasRef = useRef(null);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [exiting, setExiting] = useState(false);
   const completedRef = useRef(false);
+  const startTimeRef = useRef(0);
 
   const finishIntro = useCallback(() => {
     if (completedRef.current) return;
@@ -217,6 +228,13 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
       onComplete?.();
     }, 550);
   }, [onComplete]);
+
+  function jumpToAct(actNum) {
+    const offsets = { 1: 100, 2: 2100, 3: 4200, 4: 6300 };
+    const nextMs = offsets[actNum] || 0;
+    startTimeRef.current = performance.now() - nextMs;
+    setElapsedMs(nextMs);
+  }
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -230,17 +248,17 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
     const reduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
-    if (reduced) {
+    if (reduced && !isSummary) {
       onComplete?.();
       return;
     }
 
-    const start = performance.now();
+    startTimeRef.current = performance.now();
     let rafId = 0;
 
     function tick(now) {
       if (completedRef.current) return;
-      const elapsed = Math.min(TOTAL_DURATION_MS, now - start);
+      const elapsed = Math.min(TOTAL_DURATION_MS, now - startTimeRef.current);
       setElapsedMs(elapsed);
 
       if (elapsed >= TOTAL_DURATION_MS) {
@@ -252,7 +270,7 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [finishIntro, onComplete]);
+  }, [finishIntro, onComplete, isSummary]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -346,20 +364,60 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
 
   const progressPct = Math.min(100, (elapsedMs / TOTAL_DURATION_MS) * 100);
   const act =
-    elapsedMs < 2750 ? 1 : elapsedMs < 5550 ? 2 : elapsedMs < 8350 ? 3 : 4;
+    elapsedMs < 2050 ? 1 : elapsedMs < 4150 ? 2 : elapsedMs < 6250 ? 3 : 4;
 
-  const act1Ratio = Math.max(0, Math.min(1, elapsedMs / 1800));
+  const act1Ratio = Math.max(0, Math.min(1, elapsedMs / 1350));
   const easedAct1 = 1 - Math.pow(1 - act1Ratio, 3);
 
-  const act2Ratio = Math.max(0, Math.min(1, (elapsedMs - 2750) / 2100));
+  const act2Ratio = Math.max(0, Math.min(1, (elapsedMs - 2050) / 1550));
   const easedAct2 = 1 - Math.pow(1 - act2Ratio, 3);
-  const incomeCounter = Math.round(easedAct2 * 68000).toLocaleString('en-IN');
-  const expenseCounter = Math.round(easedAct2 * 44200).toLocaleString('en-IN');
-  const savingCounter = Math.round(easedAct2 * 23800).toLocaleString('en-IN');
-  const healthScore = Math.round(easedAct2 * 84);
 
-  const act3Ratio = Math.max(0, Math.min(1, (elapsedMs - 5550) / 2000));
+  const act3Ratio = Math.max(0, Math.min(1, (elapsedMs - 4150) / 1500));
   const easedAct3 = 1 - Math.pow(1 - act3Ratio, 3);
+
+  // Real user summary data (used when mode === 'summary')
+  const counts = dashboard?.counts || { total: 0, categorised: 0, uncategorised: 0 };
+  const sav = dashboard?.savings_summary || {};
+  const scoreObj = dashboard?.ai_finance_score || {};
+  const loanObj = dashboard?.loan_recommendation || {};
+  const goalsSummary = goalsData?.summary || {};
+  const goalsList = goalsData?.goals || [];
+  const rawCategories = dashboard?.category_breakdown || [];
+  const totalCatSpend = rawCategories.reduce((acc, c) => acc + (Number(c.amount) || 0), 0);
+
+  const summaryCategories = rawCategories.slice(0, 4).map((c, idx) => {
+    const pct = totalCatSpend > 0 ? Math.round(((Number(c.amount) || 0) / totalCatSpend) * 100) : 0;
+    return {
+      name: c.category,
+      tx: `${c.count} txns`,
+      pct,
+      amount: formatMoney(c.amount || 0, currency),
+      bar: palette.categories[idx % palette.categories.length].bar,
+    };
+  });
+
+  const incomeDisplay = isSummary
+    ? formatMoney(Math.round(easedAct2 * Number(sav.monthly_income || 0)), currency)
+    : `₹${Math.round(easedAct2 * 68000).toLocaleString('en-IN')}`;
+  const expenseDisplay = isSummary
+    ? formatMoney(Math.round(easedAct2 * Number(sav.monthly_expense || 0)), currency)
+    : `₹${Math.round(easedAct2 * 44200).toLocaleString('en-IN')}`;
+  const savingRaw = isSummary
+    ? Math.round(easedAct2 * Number(sav.monthly_savings || 0))
+    : Math.round(easedAct2 * 23800);
+  const savingDisplay = isSummary
+    ? `${savingRaw >= 0 ? '+' : ''}${formatMoney(savingRaw, currency)}`
+    : `+₹${savingRaw.toLocaleString('en-IN')}`;
+  const healthScore = isSummary
+    ? Math.round(easedAct2 * Number(scoreObj.score || 0))
+    : Math.round(easedAct2 * 84);
+
+  const goalsSavedAmt = Number(goalsSummary.total_saved_in_goals || 0);
+  const goalsTargetAmt = Number(goalsSummary.total_target_amount || 0);
+  const goalsPct = goalsTargetAmt > 0 ? Math.min(100, Math.round((goalsSavedAmt / goalsTargetAmt) * 100)) : 0;
+  const totalCreditAmt = Number(sav.total_credit ?? sav.total_income ?? 0);
+  const totalSpendAmt = Number(sav.total_expense ?? 0);
+  const firstName = (user?.full_name || user?.email || 'Your').split(' ')[0];
 
   return (
     <div
@@ -386,7 +444,7 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
               </span>
             </div>
             <div className={`text-[10px] tracking-wider uppercase font-semibold hidden sm:block ${palette.brandSubtitle}`}>
-              An AI Finance Health Coach
+              {isSummary ? `${firstName}'s Expense Summary` : 'An AI Finance Health Coach'}
             </div>
           </div>
 
@@ -398,7 +456,15 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
             <span className="tabular-nums">04</span>
             <span className={palette.stepSlash}>•</span>
             <span className={palette.stepLabel}>
-              {act === 1
+              {isSummary
+                ? act === 1
+                  ? 'My Spending'
+                  : act === 2
+                  ? 'My Cashflow & Score'
+                  : act === 3
+                  ? 'Goals, Loans & Credit'
+                  : 'My Recap'
+                : act === 1
                 ? 'Spending Tracker'
                 : act === 2
                 ? 'Saving & Analysis'
@@ -407,6 +473,23 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                 : 'Finco'}
             </span>
           </div>
+
+          {isSummary && (
+            <div className="hidden lg:flex items-center gap-1 ml-2">
+              {[1, 2, 3, 4].map((num) => (
+                <button
+                  key={num}
+                  type="button"
+                  onClick={() => jumpToAct(num)}
+                  className={`w-6 h-6 rounded-full text-[10px] font-bold transition ${
+                    act === num ? palette.skipBtn : 'opacity-50 hover:opacity-100'
+                  }`}
+                >
+                  {num}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-3">
@@ -418,7 +501,7 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
             onClick={finishIntro}
             className={`px-3.5 py-1.5 rounded-full text-[11px] font-semibold transition ${palette.skipBtn}`}
           >
-            Skip Intro →
+            {isSummary ? 'Close Summary →' : 'Skip Intro →'}
           </button>
         </div>
       </div>
@@ -433,45 +516,61 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                 <div className={`flex items-center justify-between text-xs pb-2.5 border-b ${palette.cardDivider}`}>
                   <span className={`font-bold ${palette.cardTitle} flex items-center gap-2`}>
                     <BarChart3 className={`w-4 h-4 ${palette.act1Icon}`} />
-                    Monthly Spending Breakdown
+                    {isSummary ? 'Your Top Spending Categories' : 'Monthly Spending Breakdown'}
                   </span>
                   <span className={`font-bold ${palette.mlBadge}`}>
-                    Auto-Sorted by ML
+                    {isSummary ? `${counts.total} Total Txns` : 'Auto-Sorted by ML'}
                   </span>
                 </div>
 
-                {palette.categories.map((item) => (
-                  <div key={item.name} className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <div>
-                        <span className={`font-semibold ${palette.cardTitle}`}>{item.name}</span>
-                        <span className={`ml-2 text-[11px] ${palette.mutedText} hidden sm:inline`}>
-                          ({item.tx})
+                {isSummary && summaryCategories.length === 0 ? (
+                  <div className={`py-8 text-center text-xs ${palette.subText}`}>
+                    No expenses recorded yet. Upload a CSV or Excel statement to see your live breakdown.
+                  </div>
+                ) : (
+                  (isSummary ? summaryCategories : palette.categories).map((item) => (
+                    <div key={item.name} className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <div>
+                          <span className={`font-semibold ${palette.cardTitle}`}>{item.name}</span>
+                          <span className={`ml-2 text-[11px] ${palette.mutedText} hidden sm:inline`}>
+                            ({item.tx})
+                          </span>
+                        </div>
+                        <span className={`font-bold tabular-nums ${palette.cardTitle}`}>
+                          {item.amount}{' '}
+                          <span className={palette.act1Pct}>
+                            • {Math.round(item.pct * easedAct1)}%
+                          </span>
                         </span>
                       </div>
-                      <span className={`font-bold tabular-nums ${palette.cardTitle}`}>
-                        {item.amount}{' '}
-                        <span className={palette.act1Pct}>
-                          • {Math.round(item.pct * easedAct1)}%
-                        </span>
-                      </span>
+                      <div className={`h-2.5 rounded-full ${palette.barTrack} overflow-hidden`}>
+                        <div
+                          className={`h-full rounded-full bg-gradient-to-r ${item.bar}`}
+                          style={{ width: `${Math.min(100, Math.max(4, item.pct * (isSummary ? 1.4 : 2.1) * easedAct1))}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className={`h-2.5 rounded-full ${palette.barTrack} overflow-hidden`}>
-                      <div
-                        className={`h-full rounded-full bg-gradient-to-r ${item.bar}`}
-                        style={{ width: `${item.pct * 2.1 * easedAct1}%` }}
-                      />
-                    </div>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
 
               <div className="fin-curtain-text space-y-2">
                 <h2 className={`text-2xl sm:text-4xl font-bold tracking-tight ${palette.headlinePrimary}`}>
-                  Understand your <span className={palette.headlineHighlightA}>Spending</span> instantly.
+                  {isSummary ? (
+                    <>
+                      Your <span className={palette.headlineHighlightA}>Top Expenses</span>, clearly sorted.
+                    </>
+                  ) : (
+                    <>
+                      Understand your <span className={palette.headlineHighlightA}>Spending</span> instantly.
+                    </>
+                  )}
                 </h2>
                 <p className={`text-sm ${palette.subText}`}>
-                  Bank &amp; UPI statements automatically classified into Food, Bills, Travel, Rent &amp; more.
+                  {isSummary
+                    ? `${counts.categorised} categorised and ${counts.uncategorised} pending classification across ${sav.months_count || 0} month(s).`
+                    : 'Bank & UPI statements automatically classified into Food, Bills, Travel, Rent & more.'}
                 </p>
               </div>
             </div>
@@ -493,7 +592,7 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                         Income
                       </div>
                       <div className={`text-base sm:text-lg font-extrabold mt-0.5 ${palette.incomeText}`}>
-                        ₹{incomeCounter}
+                        {incomeDisplay}
                       </div>
                     </div>
                     <div className={`p-3 rounded-2xl border ${palette.expenseBox}`}>
@@ -501,7 +600,7 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                         Spending
                       </div>
                       <div className={`text-base sm:text-lg font-extrabold mt-0.5 ${palette.expenseText}`}>
-                        ₹{expenseCounter}
+                        {expenseDisplay}
                       </div>
                     </div>
                     <div className={`p-3 rounded-2xl border ${palette.savedBox}`}>
@@ -509,7 +608,7 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                         Saved / mo
                       </div>
                       <div className={`text-base sm:text-lg font-extrabold mt-0.5 ${palette.savedText}`}>
-                        +₹{savingCounter}
+                        {savingDisplay}
                       </div>
                     </div>
                   </div>
@@ -517,8 +616,16 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                   <div className={`p-3 rounded-xl border text-xs flex items-center gap-2.5 ${palette.tipBox}`}>
                     <Sparkles className={`w-4 h-4 shrink-0 ${palette.tipIcon}`} />
                     <span>
-                      <strong>Health Coach Tip:</strong> Trim Fast Food &amp; Shopping by 15% to save{' '}
-                      <strong className={palette.tipHighlight}>+₹3,400/mo</strong> more.
+                      <strong>Health Coach Tip:</strong>{' '}
+                      {isSummary ? (
+                        scoreObj.how_to_save_tips?.[0] ||
+                        'Upload full income and expense statements to unlock tailored reduction tips.'
+                      ) : (
+                        <>
+                          Trim Fast Food &amp; Shopping by 15% to save{' '}
+                          <strong className={palette.tipHighlight}>+₹3,400/mo</strong> more.
+                        </>
+                      )}
                     </span>
                   </div>
                 </div>
@@ -532,7 +639,9 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                     <span className={`text-base font-medium ${palette.scoreDenom}`}>/100</span>
                   </div>
                   <div className={`mt-2.5 px-3 py-0.5 rounded-full text-[11px] font-bold ${palette.scorePill}`}>
-                    Grade A • Strong Surplus
+                    {isSummary
+                      ? `Grade ${scoreObj.grade || '—'} • ${scoreObj.rating_label || 'Pending'}`
+                      : 'Grade A • Strong Surplus'}
                   </div>
                 </div>
               </div>
@@ -557,19 +666,21 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                   <div className="flex items-center justify-between">
                     <span className={`inline-flex items-center gap-1.5 text-xs font-bold ${palette.act3Card1Head}`}>
                       <Target className={`w-4 h-4 ${palette.act1Icon}`} />
-                      Yearly &amp; Monthly Goals
+                      {isSummary ? 'My Goals Vaults' : 'Yearly & Monthly Goals'}
                     </span>
                     <span className={`text-[10px] font-extrabold tabular-nums ${palette.act3Card1Pct}`}>
-                      {Math.round(easedAct3 * 100)}%
+                      {isSummary ? `${Math.round(easedAct3 * goalsPct)}%` : `${Math.round(easedAct3 * 100)}%`}
                     </span>
                   </div>
                   <p className={`text-[11px] leading-relaxed ${palette.act3Body}`}>
-                    Auto-deduct on your chosen day every month or fill like a Piggybank.
+                    {isSummary
+                      ? `${goalsSummary.active_goals ?? goalsList.length} active · Saved ${formatMoney(goalsSavedAmt, currency)} of ${formatMoney(goalsTargetAmt, currency)}.`
+                      : 'Auto-deduct on your chosen day every month or fill like a Piggybank.'}
                   </p>
                   <div className={`h-2 rounded-full ${palette.act3Card1Track} overflow-hidden`}>
                     <div
                       className={`h-full rounded-full bg-gradient-to-r ${palette.act3Card1Bar}`}
-                      style={{ width: `${easedAct3 * 100}%` }}
+                      style={{ width: `${easedAct3 * (isSummary ? Math.max(4, goalsPct) : 100)}%` }}
                     />
                   </div>
                 </div>
@@ -580,14 +691,18 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                 >
                   <div className={`flex items-center gap-1.5 text-xs font-bold ${palette.act3Card2Head}`}>
                     <Lock className={`w-4 h-4 ${palette.act3Card2Foot}`} />
-                    Vault Lock &amp; Safe Loans
+                    {isSummary ? 'My Safe Loan Capacity' : 'Vault Lock & Safe Loans'}
                   </div>
                   <p className={`text-[11px] leading-relaxed ${palette.act3Body}`}>
-                    Take all funds anytime in emergencies, lock goals until 100%, and check safe EMI limits.
+                    {isSummary
+                      ? loanObj.can_take_loan
+                        ? `Eligible up to ${formatMoney(loanObj.recommended_loan_amount || 0, currency)} (Safe EMI ${formatMoney(loanObj.safe_monthly_emi || 0, currency)}/mo).`
+                        : loanObj.reason || 'Improve net monthly savings to unlock safe borrowing capacity.'
+                      : 'Take all funds anytime in emergencies, lock goals until 100%, and check safe EMI limits.'}
                   </p>
                   <div className={`inline-flex items-center gap-1 text-[10px] font-bold ${palette.act3Card2Foot}`}>
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    EMI Affordability Protected
+                    {isSummary ? loanObj.eligibility_status || 'Calculated' : 'EMI Affordability Protected'}
                   </div>
                 </div>
 
@@ -597,14 +712,18 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                 >
                   <div className={`flex items-center gap-1.5 text-xs font-bold ${palette.act3Card3Head}`}>
                     <Bot className={`w-4 h-4 ${palette.act3Card3Foot}`} />
-                    AI Health Coach Chat
+                    {isSummary ? 'All-Time Credit vs Spend' : 'AI Health Coach Chat'}
                   </div>
                   <p className={`text-[11px] leading-relaxed ${palette.act3Body}`}>
-                    Ask anything about your spending, merchants, goals, or EMI — powered by TF-IDF + Gemini.
+                    {isSummary
+                      ? `Total Credits: +${formatMoney(totalCreditAmt, currency)} · Total Spend: -${formatMoney(totalSpendAmt, currency)}.`
+                      : 'Ask anything about your spending, merchants, goals, or EMI — powered by TF-IDF + Gemini.'}
                   </p>
                   <div className={`inline-flex items-center gap-1 text-[10px] font-bold ${palette.act3Card3Foot}`}>
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    Grounded in Your Data
+                    {isSummary
+                      ? `Net: ${totalCreditAmt - totalSpendAmt >= 0 ? '+' : ''}${formatMoney(totalCreditAmt - totalSpendAmt, currency)}`
+                      : 'Grounded in Your Data'}
                   </div>
                 </div>
               </div>
@@ -628,20 +747,41 @@ export default function MotionIntro({ onComplete, theme = 'light' }) {
                 <div className="mb-4">
                   <FincoBrandMark palette={palette} sizeClass="w-16 h-16" />
                 </div>
-                <h1 className="text-6xl sm:text-7xl font-extrabold tracking-tight">
-                  <span className={palette.brandPrimary}>Fin</span>
-                  <span className={`bg-gradient-to-r ${palette.brandAccentGrad} bg-clip-text text-transparent`}>
-                    co
-                  </span>
+                <h1 className="text-4xl sm:text-6xl font-extrabold tracking-tight">
+                  {isSummary ? (
+                    <>
+                      <span className={palette.brandPrimary}>{firstName}&apos;s </span>
+                      <span className={`bg-gradient-to-r ${palette.brandAccentGrad} bg-clip-text text-transparent`}>
+                        Finco Recap
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className={palette.brandPrimary}>Fin</span>
+                      <span className={`bg-gradient-to-r ${palette.brandAccentGrad} bg-clip-text text-transparent`}>
+                        co
+                      </span>
+                    </>
+                  )}
                 </h1>
                 <p className={`mt-2 text-base sm:text-xl font-bold ${palette.act4Tagline} tracking-wide`}>
-                  An AI Finance Health Coach
+                  {isSummary
+                    ? `${counts.total} transactions · ${sav.months_count || 0} month(s) analysed`
+                    : 'An AI Finance Health Coach'}
                 </p>
                 <div className={`mt-4 h-[2px] w-48 bg-gradient-to-r from-transparent ${palette.act4Rule} to-transparent`} />
               </div>
 
               <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-semibold">
-                {['Spending', 'Saving', 'Goals', 'Analysis', 'Loan Safety', 'AI Coach'].map((f) => (
+                {(isSummary
+                  ? [
+                      `Monthly Spend: ${formatMoney(sav.monthly_expense || 0, currency)}`,
+                      `Savings Rate: ${sav.savings_rate || 0}%`,
+                      `AI Score: ${scoreObj.score || 0}/100`,
+                      `Goals: ${goalsSummary.active_goals ?? goalsList.length} active`,
+                    ]
+                  : ['Spending', 'Saving', 'Goals', 'Analysis', 'Loan Safety', 'AI Coach']
+                ).map((f) => (
                   <span key={f} className={`px-3 py-1 rounded-full ${palette.act4Chip}`}>
                     {f}
                   </span>

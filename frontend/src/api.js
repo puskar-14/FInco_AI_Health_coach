@@ -62,6 +62,19 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  changePassword: (payload) =>
+    request('/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  regenerateRecoveryCode: () =>
+    request('/auth/recovery-code/regenerate', { method: 'POST' }),
+  resetPasswordWithRecovery: (payload) =>
+    request('/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logoutAllDevices: () => request('/auth/logout-all', { method: 'POST' }),
 
   // Categories
   getCategories: () => request('/categories'),
@@ -72,12 +85,47 @@ export const api = {
   deleteCategory: (id) => request(`/categories/${id}`, { method: 'DELETE' }),
 
   // Transactions
-  uploadFile: (file) => {
+  uploadFile: (file, mode = 'auto', onUploadProgress = null) => {
     const formData = new FormData();
     formData.append('file', file);
-    return request('/transactions/upload', { method: 'POST', body: formData });
+    const url = `${API_BASE}/transactions/upload?mode=${encodeURIComponent(mode)}`;
+    if (!onUploadProgress || typeof XMLHttpRequest === 'undefined') {
+      return request(`/transactions/upload?mode=${encodeURIComponent(mode)}`, {
+        method: 'POST',
+        body: formData,
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      const token = getToken();
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          onUploadProgress(Math.min(100, Math.round((evt.loaded / evt.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let data = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          const err = new Error(data?.detail || data?.message || `Upload failed (${xhr.status})`);
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading file'));
+      xhr.send(formData);
+    });
   },
-  uploadSample: () => request('/transactions/upload-sample', { method: 'POST' }),
+  uploadSample: (mode = 'auto') =>
+    request(`/transactions/upload-sample?mode=${encodeURIComponent(mode)}`, { method: 'POST' }),
   addManualTransaction: (payload) =>
     request('/transactions/manual', {
       method: 'POST',
@@ -234,4 +282,44 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ admin_note }),
     }),
+
+  // Backup & Recovery
+  getBackupSnapshots: () => request('/backup/snapshots'),
+  restoreSnapshot: (snapshotId, mode = 'merge') =>
+    request(`/backup/snapshots/${snapshotId}/restore?mode=${encodeURIComponent(mode)}`, {
+      method: 'POST',
+    }),
+  restoreJsonBackup: (file) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return request('/backup/restore', { method: 'POST', body: formData });
+  },
+  downloadProtectedFile: async (path, fallbackFilename) => {
+    const token = getToken();
+    const res = await fetch(`${API_BASE}${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      let msg = `Download failed (${res.status})`;
+      try {
+        const data = await res.json();
+        msg = data.detail || msg;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="?([^"]+)"?/i);
+    const filename = match ? match[1] : fallbackFilename;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 };

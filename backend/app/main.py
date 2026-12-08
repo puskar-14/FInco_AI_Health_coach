@@ -1,6 +1,11 @@
+import csv
 import io
 import json
 import math
+import os
+import sqlite3
+import tempfile
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -9,10 +14,11 @@ from typing import List, Optional
 import pandas as pd
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from .analytics import (
     _compute_monthly_averages,
@@ -31,6 +37,7 @@ from .chatbot import (
 )
 from .auth import (
     create_access_token,
+    generate_recovery_code,
     get_current_user,
     hash_password,
     require_admin,
@@ -38,6 +45,7 @@ from .auth import (
 )
 from .database import (
     BASE_DIR,
+    DATA_DIR,
     Category,
     ChatMessage,
     GoalLedgerEntry,
@@ -46,6 +54,7 @@ from .database import (
     SavingsGoal,
     SessionLocal,
     Transaction,
+    TransactionBackupSnapshot,
     UploadBatch,
     User,
     VendorRule,
@@ -120,6 +129,18 @@ class ProfileUpdateRequest(BaseModel):
     existing_monthly_emi: Optional[float] = None
     savings_upi_id: Optional[str] = None
     savings_upi_name: Optional[str] = None
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=4, max_length=128)
+    logout_other_devices: bool = True
+
+
+class ResetPasswordRecoveryRequest(BaseModel):
+    email: str = Field(..., min_length=3)
+    recovery_code: str = Field(..., min_length=6)
+    new_password: str = Field(..., min_length=4, max_length=128)
 
 
 class ManualTransactionRequest(BaseModel):
@@ -239,6 +260,8 @@ def _serialize_user(user: User) -> dict:
         "existing_monthly_emi": user.existing_monthly_emi,
         "savings_upi_id": user.savings_upi_id or "",
         "savings_upi_name": user.savings_upi_name or "",
+        "has_recovery_code": bool(getattr(user, "recovery_code_hash", "")),
+        "token_version": int(getattr(user, "token_version", 1) or 1),
         "is_active": user.is_active,
         "created_at": user.created_at.isoformat() if user.created_at else None,
     }
@@ -312,9 +335,73 @@ def _clean_numeric_series(series: pd.Series) -> pd.Series:
     return pd.to_numeric(cleaned, errors="coerce")
 
 
+def _save_transaction_snapshot(
+    user_id: int, db: Session, reason: str = "manual_reset"
+) -> Optional[TransactionBackupSnapshot]:
+    """Save a JSON snapshot of a user's transactions before reset/replace (max 3 retained)."""
+    rows = (
+        db.query(Transaction)
+        .filter(Transaction.user_id == user_id)
+        .order_by(Transaction.tx_date.asc(), Transaction.id.asc())
+        .all()
+    )
+    if not rows:
+        return None
+    snap = TransactionBackupSnapshot(
+        user_id=user_id,
+        reason=reason,
+        row_count=len(rows),
+        payload_json=json.dumps([_serialize_tx(tx) for tx in rows]),
+    )
+    db.add(snap)
+    db.flush()
+
+    stale = (
+        db.query(TransactionBackupSnapshot)
+        .filter(TransactionBackupSnapshot.user_id == user_id)
+        .order_by(
+            TransactionBackupSnapshot.created_at.desc(),
+            TransactionBackupSnapshot.id.desc(),
+        )
+        .offset(3)
+        .all()
+    )
+    for old_snap in stale:
+        db.delete(old_snap)
+    return snap
+
+
+UPLOAD_GAP_CONFIRM_DAYS = 45
+
+
+def _tx_dedup_key(
+    tx_date_val: date,
+    tx_time_val: str,
+    amount_val: float,
+    tx_type_val: str,
+    desc_val: str,
+) -> tuple:
+    """Build a normalized signature for overlap deduplication across uploads."""
+    norm_desc = " ".join((desc_val or "").strip().lower().split())
+    norm_time = (tx_time_val or "").strip()
+    return (
+        tx_date_val.isoformat() if hasattr(tx_date_val, "isoformat") else str(tx_date_val),
+        norm_time,
+        round(abs(float(amount_val)), 2),
+        (tx_type_val or "debit").strip().lower(),
+        norm_desc,
+    )
+
+
 def _ingest_dataframe(
-    df: pd.DataFrame, filename: str, user: User, db: Session
+    df: pd.DataFrame, filename: str, user: User, db: Session, mode: str = "auto"
 ) -> dict:
+    mode = (mode or "auto").strip().lower()
+    if mode not in ("auto", "merge", "replace"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid upload mode. Expected auto, merge, or replace.",
+        )
     if df.empty:
         raise HTTPException(status_code=400, detail="Uploaded file contains no rows.")
 
@@ -431,6 +518,133 @@ def _ingest_dataframe(
         else:
             sub_types.append("debit")
 
+    new_min_date = min(sub_dates)
+    new_max_date = max(sub_dates)
+
+    existing_min, existing_max, existing_count = (
+        db.query(
+            func.min(Transaction.tx_date),
+            func.max(Transaction.tx_date),
+            func.count(Transaction.id),
+        )
+        .filter(Transaction.user_id == user.id)
+        .first()
+    )
+    existing_count = int(existing_count or 0)
+
+    gap_days = 0
+    has_overlap = False
+    if existing_count > 0 and existing_min and existing_max:
+        if new_min_date > existing_max:
+            gap_days = (new_min_date - existing_max).days
+        elif existing_min > new_max_date:
+            gap_days = (existing_min - new_max_date).days
+        else:
+            has_overlap = new_min_date <= existing_max and new_max_date >= existing_min
+
+    if mode == "auto" and existing_count > 0 and gap_days >= UPLOAD_GAP_CONFIRM_DAYS:
+        gap_months = round(gap_days / 30.4, 1)
+        return {
+            "status": "needs_confirmation",
+            "reason": "large_gap",
+            "gap_days": gap_days,
+            "gap_months_approx": gap_months,
+            "filename": filename,
+            "existing_range": {
+                "min_date": existing_min.isoformat(),
+                "max_date": existing_max.isoformat(),
+                "count": existing_count,
+            },
+            "new_range": {
+                "min_date": new_min_date.isoformat(),
+                "max_date": new_max_date.isoformat(),
+                "count": len(sub_dates),
+            },
+            "message": (
+                f"Detected a {gap_days}-day (~{gap_months} month) gap between your existing data "
+                f"({existing_min.isoformat()} to {existing_max.isoformat()}) and this upload "
+                f"({new_min_date.isoformat()} to {new_max_date.isoformat()}). "
+                "Do you want to start fresh with the new data or merge both periods?"
+            ),
+        }
+
+    replaced_count = 0
+    if mode == "replace" and existing_count > 0:
+        _save_transaction_snapshot(user.id, db, reason="upload_replace")
+        replaced_count = (
+            db.query(Transaction).filter(Transaction.user_id == user.id).delete()
+        )
+        db.query(UploadBatch).filter(UploadBatch.user_id == user.id).delete()
+        has_overlap = False
+        existing_counts: Counter = Counter()
+    elif has_overlap:
+        overlap_rows = (
+            db.query(
+                Transaction.tx_date,
+                Transaction.tx_time,
+                Transaction.amount,
+                Transaction.tx_type,
+                Transaction.description,
+            )
+            .filter(
+                Transaction.user_id == user.id,
+                Transaction.tx_date >= new_min_date,
+                Transaction.tx_date <= new_max_date,
+            )
+            .all()
+        )
+        existing_counts = Counter(
+            _tx_dedup_key(r.tx_date, r.tx_time, r.amount, r.tx_type, r.description)
+            for r in overlap_rows
+        )
+    else:
+        existing_counts = Counter()
+
+    skipped_duplicates = 0
+    if existing_counts:
+        consumed_counts: Counter = Counter()
+        keep_indices: List[int] = []
+        for idx in range(len(sub_descs)):
+            d_key = _tx_dedup_key(
+                sub_dates[idx],
+                sub_times[idx],
+                sub_amts[idx],
+                sub_types[idx],
+                sub_descs[idx],
+            )
+            if consumed_counts[d_key] < existing_counts[d_key]:
+                consumed_counts[d_key] += 1
+                skipped_duplicates += 1
+            else:
+                keep_indices.append(idx)
+
+        sub_descs = [sub_descs[idx] for idx in keep_indices]
+        sub_dates = [sub_dates[idx] for idx in keep_indices]
+        sub_times = [sub_times[idx] for idx in keep_indices]
+        sub_merchants = [sub_merchants[idx] for idx in keep_indices]
+        sub_amts = [sub_amts[idx] for idx in keep_indices]
+        sub_types = [sub_types[idx] for idx in keep_indices]
+
+    if not sub_descs:
+        db.commit()
+        return {
+            "status": "completed",
+            "mode_applied": mode,
+            "batch_id": None,
+            "filename": filename,
+            "total_processed": 0,
+            "categorised_count": 0,
+            "uncategorised_count": 0,
+            "skipped_duplicates": skipped_duplicates,
+            "replaced_count": replaced_count,
+            "overlap_detected": has_overlap,
+            "new_range": {
+                "min_date": new_min_date.isoformat(),
+                "max_date": new_max_date.isoformat(),
+            },
+            "transactions": [],
+        }
+
     # Single vectorized ML batch prediction across all rows
     ml_inputs = list(zip(sub_descs, sub_merchants, sub_types))
     preds = classifier.predict_batch(ml_inputs)
@@ -532,11 +746,20 @@ def _ingest_dataframe(
     ]
 
     return {
+        "status": "completed",
+        "mode_applied": mode,
         "batch_id": batch.id,
         "filename": filename,
         "total_processed": len(rows_to_insert),
         "categorised_count": cat_count,
         "uncategorised_count": uncat_count,
+        "skipped_duplicates": skipped_duplicates,
+        "replaced_count": replaced_count,
+        "overlap_detected": has_overlap,
+        "new_range": {
+            "min_date": new_min_date.isoformat(),
+            "max_date": new_max_date.isoformat(),
+        },
         "transactions": preview_serialized,
     }
 
@@ -669,17 +892,24 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
         # Allow admin signup only if explicitly requested for demo/setup? Better: restrict self-signup to 'user' for security,
         # while seeded admin + admin role promotion exists!
         role = "user"
+    recovery_code = generate_recovery_code()
     user = User(
         email=email,
         full_name=payload.full_name.strip(),
         password_hash=hash_password(payload.password),
+        recovery_code_hash=hash_password(recovery_code),
         role=role,
     )
     db.add(user)
     db.commit()
     db.refresh(user)
     token = create_access_token(user)
-    return {"access_token": token, "token_type": "bearer", "user": _serialize_user(user)}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "recovery_code": recovery_code,
+        "user": _serialize_user(user),
+    }
 
 
 @app.post("/api/auth/login")
@@ -726,6 +956,87 @@ def update_profile(
     db.commit()
     db.refresh(current_user)
     return _serialize_user(current_user)
+
+
+@app.post("/api/auth/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not verify_password(payload.current_password, current_user.password_hash):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    current_user.password_hash = hash_password(payload.new_password)
+    if payload.logout_other_devices:
+        current_user.token_version = int(getattr(current_user, "token_version", 1) or 1) + 1
+    db.commit()
+    db.refresh(current_user)
+    new_token = create_access_token(current_user)
+    return {
+        "changed": True,
+        "access_token": new_token,
+        "token_type": "bearer",
+        "user": _serialize_user(current_user),
+    }
+
+
+@app.post("/api/auth/recovery-code/regenerate")
+def regenerate_recovery_code(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    code = generate_recovery_code()
+    current_user.recovery_code_hash = hash_password(code)
+    db.commit()
+    db.refresh(current_user)
+    return {
+        "recovery_code": code,
+        "user": _serialize_user(current_user),
+    }
+
+
+@app.post("/api/auth/reset-password")
+def reset_password_with_recovery(
+    payload: ResetPasswordRecoveryRequest,
+    db: Session = Depends(get_db),
+):
+    email = payload.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+    stored_rec = getattr(user, "recovery_code_hash", "") if user else ""
+    if (
+        not user
+        or not user.is_active
+        or not stored_rec
+        or not verify_password(payload.recovery_code.strip().upper(), stored_rec)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid email or recovery key. Generate a recovery key inside Profile first if not configured.",
+        )
+
+    user.password_hash = hash_password(payload.new_password)
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+    new_code = generate_recovery_code()
+    user.recovery_code_hash = hash_password(new_code)
+    db.commit()
+    return {
+        "reset": True,
+        "new_recovery_code": new_code,
+        "message": "Password reset successful and all previous sessions signed out.",
+    }
+
+
+@app.post("/api/auth/logout-all")
+def logout_all_devices(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    current_user.token_version = int(getattr(current_user, "token_version", 1) or 1) + 1
+    db.commit()
+    return {
+        "logged_out_all": True,
+        "token_version": current_user.token_version,
+    }
 
 
 # -------------------- Routes: Categories --------------------
@@ -826,6 +1137,7 @@ def delete_category(
 @app.post("/api/transactions/upload")
 async def upload_transactions(
     file: UploadFile = File(...),
+    mode: str = Query("auto"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -852,11 +1164,12 @@ async def upload_transactions(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to parse file: {exc}")
 
-    return _ingest_dataframe(df, filename, current_user, db)
+    return _ingest_dataframe(df, filename, current_user, db, mode=mode)
 
 
 @app.post("/api/transactions/upload-sample")
 def upload_sample_dataset(
+    mode: str = Query("auto"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -864,7 +1177,7 @@ def upload_sample_dataset(
     if not sample_path.exists():
         raise HTTPException(status_code=404, detail="Sample dataset not found")
     df = pd.read_csv(sample_path)
-    return _ingest_dataframe(df, "sample_transactions.csv", current_user, db)
+    return _ingest_dataframe(df, "sample_transactions.csv", current_user, db, mode=mode)
 
 
 @app.get("/api/transactions/sample-csv")
@@ -1151,10 +1464,14 @@ def reset_user_transactions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    snap = _save_transaction_snapshot(current_user.id, db, reason="manual_reset")
     deleted_tx = db.query(Transaction).filter(Transaction.user_id == current_user.id).delete()
     db.query(UploadBatch).filter(UploadBatch.user_id == current_user.id).delete()
     db.commit()
-    return {"deleted_transactions": deleted_tx}
+    return {
+        "deleted_transactions": deleted_tx,
+        "snapshot_id": snap.id if snap else None,
+    }
 
 
 # -------------------- Routes: Analytics, AI Score & Loan Advisor --------------------
@@ -2821,3 +3138,427 @@ async def razorpay_webhook_handler(
         db.commit()
 
     return {"received": True, "matched_goal": True, "goal_id": goal.id}
+
+
+# -------------------- Routes: Data Backup, Recovery & Snapshots --------------------
+
+@app.get("/api/backup/snapshots")
+def list_backup_snapshots(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    snaps = (
+        db.query(TransactionBackupSnapshot)
+        .filter(TransactionBackupSnapshot.user_id == current_user.id)
+        .order_by(
+            TransactionBackupSnapshot.created_at.desc(),
+            TransactionBackupSnapshot.id.desc(),
+        )
+        .all()
+    )
+    return {
+        "snapshots": [
+            {
+                "id": s.id,
+                "reason": s.reason,
+                "row_count": s.row_count,
+                "created_at": s.created_at.isoformat() if s.created_at else None,
+            }
+            for s in snaps
+        ]
+    }
+
+
+def _restore_tx_items(
+    items: list,
+    user: User,
+    db: Session,
+    batch_label: str,
+    replace_existing: bool = False,
+) -> tuple:
+    if replace_existing:
+        db.query(Transaction).filter(Transaction.user_id == user.id).delete()
+        db.query(UploadBatch).filter(UploadBatch.user_id == user.id).delete()
+
+    existing_rows = (
+        db.query(
+            Transaction.tx_date,
+            Transaction.tx_time,
+            Transaction.amount,
+            Transaction.tx_type,
+            Transaction.description,
+        )
+        .filter(Transaction.user_id == user.id)
+        .all()
+    )
+    existing_counts = Counter(
+        _tx_dedup_key(r.tx_date, r.tx_time, r.amount, r.tx_type, r.description)
+        for r in existing_rows
+    )
+    consumed_counts: Counter = Counter()
+    to_insert = []
+    skipped = 0
+    now_ts = utcnow()
+
+    batch = UploadBatch(user_id=user.id, filename=batch_label)
+    db.add(batch)
+    db.flush()
+
+    for raw in items:
+        try:
+            tx_date_obj = (
+                date.fromisoformat(str(raw["tx_date"])[:10])
+                if raw.get("tx_date")
+                else date.today()
+            )
+            amt = abs(float(raw.get("amount", 0) or 0))
+            if amt <= 0:
+                continue
+        except (ValueError, TypeError):
+            continue
+
+        tx_time = str(raw.get("tx_time") or "")[:12]
+        tx_type = str(raw.get("tx_type") or "debit").lower()
+        desc = str(raw.get("description") or "").strip()
+        if not desc:
+            continue
+
+        d_key = _tx_dedup_key(tx_date_obj, tx_time, amt, tx_type, desc)
+        if consumed_counts[d_key] < existing_counts[d_key]:
+            consumed_counts[d_key] += 1
+            skipped += 1
+            continue
+
+        group_status = str(raw.get("group_status") or "uncategorised")
+        if group_status not in ("categorised", "uncategorised"):
+            group_status = "uncategorised"
+
+        to_insert.append(
+            {
+                "user_id": user.id,
+                "batch_id": batch.id,
+                "tx_date": tx_date_obj,
+                "tx_time": tx_time,
+                "description": desc,
+                "merchant": str(raw.get("merchant") or ""),
+                "amount": amt,
+                "tx_type": tx_type,
+                "group_status": group_status,
+                "predicted_category": str(raw.get("predicted_category") or "Uncategorised"),
+                "category": str(raw.get("category") or "Uncategorised"),
+                "confidence": float(raw.get("confidence") or 0.0),
+                "classification_source": str(raw.get("classification_source") or "backup_restore"),
+                "user_notes": str(raw.get("user_notes") or ""),
+                "created_at": now_ts,
+                "updated_at": now_ts,
+            }
+        )
+
+    if not to_insert:
+        db.delete(batch)
+        db.flush()
+        return 0, skipped
+
+    for start in range(0, len(to_insert), 10000):
+        db.bulk_insert_mappings(Transaction, to_insert[start : start + 10000])
+
+    batch.total_rows = len(to_insert)
+    batch.categorised_count = sum(1 for r in to_insert if r["group_status"] == "categorised")
+    batch.uncategorised_count = len(to_insert) - batch.categorised_count
+    return len(to_insert), skipped
+
+
+@app.post("/api/backup/snapshots/{snapshot_id}/restore")
+def restore_snapshot(
+    snapshot_id: int,
+    mode: str = Query("merge"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    snap = (
+        db.query(TransactionBackupSnapshot)
+        .filter(
+            TransactionBackupSnapshot.id == snapshot_id,
+            TransactionBackupSnapshot.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not snap:
+        raise HTTPException(status_code=404, detail="Backup snapshot not found")
+
+    try:
+        items = json.loads(snap.payload_json)
+    except Exception:
+        items = []
+
+    restored_count, skipped = _restore_tx_items(
+        items=items,
+        user=current_user,
+        db=db,
+        batch_label=f"Snapshot #{snap.id} Restore",
+        replace_existing=(mode.strip().lower() == "replace"),
+    )
+    db.commit()
+    return {
+        "restored_transactions": restored_count,
+        "skipped_duplicates": skipped,
+        "snapshot_id": snap.id,
+    }
+
+
+@app.get("/api/backup/export")
+def export_user_backup_json(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    txs = (
+        db.query(Transaction)
+        .filter(Transaction.user_id == current_user.id)
+        .order_by(Transaction.tx_date.asc(), Transaction.id.asc())
+        .all()
+    )
+    rules = (
+        db.query(VendorRule)
+        .filter(VendorRule.user_id == current_user.id)
+        .order_by(VendorRule.id.asc())
+        .all()
+    )
+    goals = (
+        db.query(SavingsGoal)
+        .filter(SavingsGoal.user_id == current_user.id)
+        .order_by(SavingsGoal.id.asc())
+        .all()
+    )
+
+    payload = {
+        "schema": "finco_backup_v1",
+        "exported_at": utcnow().isoformat(),
+        "user": {
+            "email": current_user.email,
+            "full_name": current_user.full_name,
+            "monthly_income_override": current_user.monthly_income_override,
+            "existing_monthly_emi": current_user.existing_monthly_emi,
+        },
+        "vendor_rules": [
+            {
+                "vendor_signature": r.vendor_signature,
+                "sample_description": r.sample_description,
+                "category": r.category,
+            }
+            for r in rules
+        ],
+        "transactions": [_serialize_tx(tx) for tx in txs],
+        "goals": [
+            {
+                "title": g.title,
+                "target_amount": g.target_amount,
+                "current_amount": g.current_amount,
+                "period_type": g.period_type,
+                "duration_months": g.duration_months,
+                "funding_mode": g.funding_mode,
+                "deduction_day": g.deduction_day,
+                "auto_deduct_amount": g.auto_deduct_amount,
+                "lock_policy": g.lock_policy,
+                "status": g.status,
+                "ledger_entries": [
+                    {
+                        "entry_type": le.entry_type,
+                        "amount": le.amount,
+                        "note": le.note,
+                        "payment_method": le.payment_method,
+                        "payment_ref": le.payment_ref,
+                    }
+                    for le in g.ledger_entries
+                ],
+            }
+            for g in goals
+        ],
+    }
+    stamp = date.today().strftime("%Y%m%d")
+    return Response(
+        content=json.dumps(payload, indent=2),
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="finco_backup_{stamp}.json"'
+        },
+    )
+
+
+@app.get("/api/backup/export-csv")
+def export_user_transactions_csv(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    txs = (
+        db.query(Transaction)
+        .filter(Transaction.user_id == current_user.id)
+        .order_by(Transaction.tx_date.asc(), Transaction.id.asc())
+        .all()
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "tx_date",
+            "tx_time",
+            "description",
+            "merchant",
+            "amount",
+            "tx_type",
+            "group_status",
+            "category",
+            "confidence",
+            "classification_source",
+            "user_notes",
+        ]
+    )
+    for tx in txs:
+        writer.writerow(
+            [
+                tx.tx_date.isoformat(),
+                tx.tx_time or "",
+                tx.description,
+                tx.merchant,
+                round(tx.amount, 2),
+                tx.tx_type,
+                tx.group_status,
+                tx.category,
+                round(tx.confidence, 4),
+                tx.classification_source,
+                tx.user_notes or "",
+            ]
+        )
+    stamp = date.today().strftime("%Y%m%d")
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="finco_transactions_{stamp}.csv"'
+        },
+    )
+
+
+@app.post("/api/backup/restore")
+async def restore_from_json_backup(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    raw_bytes = await file.read()
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON backup file: {exc}")
+
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Backup root must be a JSON object")
+
+    tx_items = data.get("transactions") or []
+    rule_items = data.get("vendor_rules") or []
+    goal_items = data.get("goals") or []
+
+    restored_rules = 0
+    existing_sigs = {
+        r.vendor_signature
+        for r in db.query(VendorRule.vendor_signature)
+        .filter(VendorRule.user_id == current_user.id)
+        .all()
+    }
+    for rule in rule_items:
+        sig = str(rule.get("vendor_signature") or "").strip().lower()
+        cat = str(rule.get("category") or "").strip()
+        if sig and cat and sig not in existing_sigs:
+            db.add(
+                VendorRule(
+                    user_id=current_user.id,
+                    vendor_signature=sig,
+                    sample_description=str(rule.get("sample_description") or "")[:500],
+                    category=cat[:80],
+                )
+            )
+            existing_sigs.add(sig)
+            restored_rules += 1
+
+    restored_txs, skipped_txs = _restore_tx_items(
+        items=tx_items,
+        user=current_user,
+        db=db,
+        batch_label=f"Backup Restore ({file.filename or 'backup.json'})",
+        replace_existing=False,
+    )
+
+    existing_goal_titles = {
+        g.title.strip().lower()
+        for g in db.query(SavingsGoal.title)
+        .filter(SavingsGoal.user_id == current_user.id)
+        .all()
+    }
+    restored_goals = 0
+    for g in goal_items:
+        title = str(g.get("title") or "").strip()
+        if not title or title.lower() in existing_goal_titles:
+            continue
+        goal = SavingsGoal(
+            user_id=current_user.id,
+            title=title[:120],
+            target_amount=max(1.0, float(g.get("target_amount") or 100.0)),
+            current_amount=max(0.0, float(g.get("current_amount") or 0.0)),
+            period_type=str(g.get("period_type") or "yearly")[:20],
+            duration_months=max(1, int(g.get("duration_months") or 12)),
+            funding_mode=str(g.get("funding_mode") or "piggybank")[:25],
+            deduction_day=g.get("deduction_day"),
+            auto_deduct_amount=g.get("auto_deduct_amount"),
+            lock_policy=str(g.get("lock_policy") or "emergency_flexible")[:30],
+            status=str(g.get("status") or "active")[:25],
+        )
+        db.add(goal)
+        db.flush()
+        for le in g.get("ledger_entries") or []:
+            db.add(
+                GoalLedgerEntry(
+                    goal_id=goal.id,
+                    user_id=current_user.id,
+                    entry_type=str(le.get("entry_type") or "contribution")[:30],
+                    amount=float(le.get("amount") or 0.0),
+                    note=str(le.get("note") or "")[:300],
+                    payment_method=str(le.get("payment_method") or "backup_restore")[:30],
+                    payment_ref=str(le.get("payment_ref") or "")[:120],
+                )
+            )
+        existing_goal_titles.add(title.lower())
+        restored_goals += 1
+
+    db.commit()
+    return {
+        "restored_transactions": restored_txs,
+        "skipped_duplicate_transactions": skipped_txs,
+        "restored_rules": restored_rules,
+        "restored_goals": restored_goals,
+    }
+
+
+@app.get("/api/admin/backup/database")
+def download_admin_database_backup(
+    admin_user: User = Depends(require_admin),
+):
+    db_path = DATA_DIR / "finance_app.db"
+    if not db_path.exists():
+        raise HTTPException(status_code=404, detail="Database file not found")
+
+    fd, tmp_path = tempfile.mkstemp(prefix="finco_db_backup_", suffix=".db")
+    os.close(fd)
+    src_conn = sqlite3.connect(str(db_path))
+    dst_conn = sqlite3.connect(tmp_path)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return FileResponse(
+        path=tmp_path,
+        filename=f"finco_db_backup_{stamp}.db",
+        media_type="application/octet-stream",
+        background=BackgroundTask(lambda p: os.path.exists(p) and os.remove(p), tmp_path),
+    )

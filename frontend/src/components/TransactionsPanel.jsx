@@ -20,6 +20,7 @@ import {
   Filter,
   HelpCircle,
   Layers,
+  Loader2,
   PieChart as PieIcon,
   Search,
   Sparkles,
@@ -677,6 +678,22 @@ export default function TransactionsPanel({
           )}
         </div>
       </div>
+
+      {(bulkSaving || savingId !== null) && (
+        <div className="p-3.5 rounded-xl bg-[#EEF0FF] dark:bg-[#5367FF]/15 border border-[#5367FF]/30 text-xs text-[#312E81] dark:text-indigo-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 font-semibold">
+            <Loader2 className="w-4 h-4 text-[#5367FF] animate-spin shrink-0" />
+            <span>
+              {bulkSaving
+                ? 'Categorizing page rows, propagating Vendor Rules across your ledger, and updating AI Score...'
+                : 'Applying category, learning Vendor Rule for matching transactions, and syncing analytics...'}
+            </span>
+          </div>
+          <div className="w-28 h-1.5 rounded-full bg-white/70 dark:bg-slate-800 overflow-hidden">
+            <div className="h-full w-2/3 rounded-full bg-gradient-to-r from-[#5367FF] to-[#00B386] animate-pulse" />
+          </div>
+        </div>
+      )}
 
       {ruleBanner && (
         <div className="p-3.5 rounded-xl bg-[#E5F8F3] dark:bg-[#00B386]/15 border border-[#00B386]/30 text-xs text-[#065F46] dark:text-[#A7F3D0] flex items-center justify-between gap-3 font-medium">

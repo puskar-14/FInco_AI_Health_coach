@@ -157,8 +157,10 @@ def _single_pass_aggregate(
         base_income = float(user.monthly_income_override or 0.0)
         savings_summary = {
             "months_count": 1,
+            "total_credit": 0.0,
             "total_income": base_income,
             "total_expense": 0.0,
+            "total_net_balance": 0.0,
             "total_categorised_expense": 0.0,
             "total_uncategorised_expense": 0.0,
             "monthly_income": base_income,
@@ -182,8 +184,10 @@ def _single_pass_aggregate(
         savings_rate = (monthly_savings / monthly_income) * 100.0 if monthly_income > 0 else 0.0
         savings_summary = {
             "months_count": months_count,
+            "total_credit": round(detected_income, 2),
             "total_income": round(total_income, 2),
             "total_expense": round(total_expense, 2),
+            "total_net_balance": round(detected_income - total_expense, 2),
             "total_categorised_expense": round(total_cat_expense, 2),
             "total_uncategorised_expense": round(total_uncat_expense, 2),
             "monthly_income": round(monthly_income, 2),
@@ -300,6 +304,7 @@ def _single_pass_aggregate(
         monthly_series.append(
             {
                 "month": m_str,
+                "credit_received": round(v[0], 2),
                 "income": round(inc, 2),
                 "categorised_expense": round(v[1], 2),
                 "uncategorised_expense": round(v[2], 2),

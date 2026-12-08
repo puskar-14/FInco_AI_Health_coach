@@ -1,13 +1,17 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Bot,
+  ChevronDown,
+  Database,
+  KeyRound,
   LayoutDashboard,
   ListFilter,
   LogOut,
   Moon,
   PiggyBank,
   Play,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Sun,
@@ -18,6 +22,7 @@ import {
 import { api, getToken, setToken } from './api';
 import AuthView from './components/AuthView';
 import UploadSection from './components/UploadSection';
+import Dashboard from './components/Dashboard';
 import TransactionsPanel from './components/TransactionsPanel';
 import ExpenseCharts from './components/ExpenseCharts';
 import AiFinanceScore from './components/AiFinanceScore';
@@ -25,11 +30,13 @@ import LoanAdvisor from './components/LoanAdvisor';
 import GoalsPlanner from './components/GoalsPlanner';
 import AiChatbot from './components/AiChatbot';
 import AdminConsole from './components/AdminConsole';
+import ProfileModal from './components/ProfileModal';
 import MotionIntro from './components/MotionIntro';
 import { formatMoney } from './utils/format';
 
 export default function App() {
   const [showIntro, setShowIntro] = useState(true);
+  const [introMode, setIntroMode] = useState('startup');
   const [introRunKey, setIntroRunKey] = useState(0);
   const handleIntroComplete = useCallback(() => setShowIntro(false), []);
 
@@ -61,7 +68,36 @@ export default function App() {
   const [categories, setCategories] = useState([]);
   const [transactionsData, setTransactionsData] = useState(null);
   const [dashboard, setDashboard] = useState(null);
+  const [goalsData, setGoalsData] = useState(null);
   const [loadingData, setLoadingData] = useState(false);
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
+  const [profileSection, setProfileSection] = useState('security');
+  const profileMenuRef = useRef(null);
+
+  useEffect(() => {
+    if (!showProfileMenu) return;
+    function handleOutside(e) {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target)) {
+        setShowProfileMenu(false);
+      }
+    }
+    function handleKey(e) {
+      if (e.key === 'Escape') setShowProfileMenu(false);
+    }
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [showProfileMenu]);
+
+  function openProfileSection(sec) {
+    setShowProfileMenu(false);
+    setProfileSection(sec);
+    setShowProfile(true);
+  }
 
   useEffect(() => {
     sessionStorage.setItem('finai_active_tab', activeTab);
@@ -95,14 +131,16 @@ export default function App() {
       const effectiveParams = overrideParams && typeof overrideParams === 'object' ? overrideParams : txParams;
       setLoadingData(true);
       try {
-        const [cats, txs, dash] = await Promise.all([
+        const [cats, txs, dash, goals] = await Promise.all([
           api.getCategories(),
           api.getTransactions(effectiveParams),
           api.getDashboard({ currency }),
+          api.getGoals({ currency }).catch(() => null),
         ]);
         setCategories(cats);
         setTransactionsData(txs);
         setDashboard(dash);
+        if (goals) setGoalsData(goals);
       } catch (err) {
         console.error('Failed to load workspace:', err);
       } finally {
@@ -115,9 +153,16 @@ export default function App() {
   useEffect(() => {
     if (user) {
       api.getDashboard({ currency }).then(setDashboard).catch(() => {});
+      api.getGoals({ currency }).then(setGoalsData).catch(() => {});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currency]);
+
+  useEffect(() => {
+    if (user && activeTab === 'dashboard') {
+      api.getGoals({ currency }).then(setGoalsData).catch(() => {});
+    }
+  }, [activeTab, user, currency]);
 
   useEffect(() => {
     async function init() {
@@ -176,9 +221,22 @@ export default function App() {
     setUser(null);
     setDashboard(null);
     setTransactionsData(null);
+    setGoalsData(null);
+    setShowProfileMenu(false);
+    setShowProfile(false);
     sessionStorage.removeItem('finai_active_tab');
     sessionStorage.removeItem('finai_tx_params');
     setActiveTab('overview');
+  }
+
+  async function handleLogoutAllDevices() {
+    try {
+      await api.logoutAllDevices();
+    } catch {
+      // ignore if token already expired
+    } finally {
+      handleLogout();
+    }
   }
 
   if (bootstrapping && !user) {
@@ -215,7 +273,8 @@ export default function App() {
   }
 
   const tabs = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'overview', label: 'Overview', icon: Sparkles },
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     {
       id: 'transactions',
       label: 'Transactions',
@@ -240,7 +299,16 @@ export default function App() {
   return (
     <>
       {showIntro && (
-        <MotionIntro key={introRunKey} theme={theme} onComplete={handleIntroComplete} />
+        <MotionIntro
+          key={introRunKey}
+          theme={theme}
+          mode={introMode}
+          dashboard={dashboard}
+          goalsData={goalsData}
+          user={user}
+          currency={currency}
+          onComplete={handleIntroComplete}
+        />
       )}
       <div className="min-h-screen bg-[#F7F9FC] dark:bg-[#0B0F17] text-[#111827] dark:text-slate-100 flex flex-col">
       {/* Groww / Sahi Style Sticky Navbar */}
@@ -310,13 +378,15 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setIntroMode('summary');
                 setIntroRunKey((k) => k + 1);
                 setShowIntro(true);
               }}
-              title="Replay Startup Motion"
-              className="p-2 rounded-full bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E5E9F0] dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:border-[#00B386] transition"
+              title="Watch Personalized Expense Summary"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#E5F8F3]/80 dark:bg-[#00B386]/15 border border-[#00B386]/30 text-[#009E76] dark:text-[#00D09C] hover:border-[#00B386] text-xs font-bold transition"
             >
-              <Play className="w-3.5 h-3.5 text-[#00B386]" />
+              <Sparkles className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">My Summary</span>
             </button>
 
             <button
@@ -332,24 +402,120 @@ export default function App() {
               )}
             </button>
 
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E5E9F0] dark:border-[#1E293B] text-xs">
-              {user.role === 'admin' ? (
-                <ShieldCheck className="w-3.5 h-3.5 text-[#5367FF]" />
-              ) : (
-                <UserIcon className="w-3.5 h-3.5 text-[#00B386]" />
-              )}
-              <span className="font-semibold text-[#111827] dark:text-white hidden sm:inline">
-                {user.full_name}
-              </span>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-bold ${
-                  user.role === 'admin'
-                    ? 'bg-[#EEF0FF] text-[#5367FF] dark:bg-[#5367FF]/20 dark:text-indigo-300'
-                    : 'bg-[#E5F8F3] text-[#009E76] dark:bg-[#00B386]/20 dark:text-[#00D09C]'
-                }`}
+            <div className="relative" ref={profileMenuRef}>
+              <button
+                type="button"
+                onClick={() => setShowProfileMenu((v) => !v)}
+                title="Account Options"
+                className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#F8FAFC] dark:bg-[#0B0F17] border border-[#E5E9F0] dark:border-[#1E293B] hover:border-[#00B386] text-xs transition cursor-pointer"
               >
-                {user.role}
-              </span>
+                {user.role === 'admin' ? (
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#5367FF]" />
+                ) : (
+                  <UserIcon className="w-3.5 h-3.5 text-[#00B386]" />
+                )}
+                <span className="font-semibold text-[#111827] dark:text-white hidden sm:inline">
+                  {user.full_name}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-bold ${
+                    user.role === 'admin'
+                      ? 'bg-[#EEF0FF] text-[#5367FF] dark:bg-[#5367FF]/20 dark:text-indigo-300'
+                      : 'bg-[#E5F8F3] text-[#009E76] dark:bg-[#00B386]/20 dark:text-[#00D09C]'
+                  }`}
+                >
+                  {user.role}
+                </span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+                    showProfileMenu ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {showProfileMenu && (
+                <div className="absolute right-0 mt-2 w-64 fin-card p-2 shadow-2xl border border-[#E5E9F0] dark:border-[#1E293B] z-50 space-y-1">
+                  <div className="px-3 py-2 border-b border-[#F1F5F9] dark:border-[#1E293B]">
+                    <div className="text-xs font-extrabold text-[#111827] dark:text-white truncate">
+                      {user.full_name}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {user.email}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => openProfileSection('profile')}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B]/60 transition"
+                  >
+                    <UserIcon className="w-4 h-4 text-[#00B386] shrink-0" />
+                    <div>
+                      <div>Profile Info</div>
+                      <div className="text-[10px] font-normal text-slate-400">
+                        Name, income &amp; EMI settings
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openProfileSection('security')}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B]/60 transition"
+                  >
+                    <KeyRound className="w-4 h-4 text-[#5367FF] shrink-0" />
+                    <div>
+                      <div>Password Reset &amp; Recovery</div>
+                      <div className="text-[10px] font-normal text-slate-400">
+                        Change password or generate key
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openProfileSection('backup')}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B]/60 transition"
+                  >
+                    <Database className="w-4 h-4 text-amber-500 shrink-0" />
+                    <div>
+                      <div>Data Backup &amp; Snapshots</div>
+                      <div className="text-[10px] font-normal text-slate-400">
+                        Export JSON/CSV or undo reset
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="border-t border-[#F1F5F9] dark:border-[#1E293B] pt-1 space-y-1">
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B]/60 transition"
+                    >
+                      <LogOut className="w-4 h-4 text-slate-500 shrink-0" />
+                      <span>Logout (This Device)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setShowProfileMenu(false);
+                        if (
+                          window.confirm(
+                            'Log out from ALL browsers and devices? Active sessions elsewhere will be signed out immediately.'
+                          )
+                        ) {
+                          await handleLogoutAllDevices();
+                        }
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-bold text-[#EB5B3C] hover:bg-rose-50 dark:hover:bg-rose-500/10 transition"
+                    >
+                      <ShieldAlert className="w-4 h-4 shrink-0" />
+                      <span>Logout All Devices</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <button
@@ -479,6 +645,21 @@ export default function App() {
           </div>
         )}
 
+        {activeTab === 'dashboard' && (
+          <Dashboard
+            user={user}
+            dashboard={dashboard}
+            transactionsData={transactionsData}
+            goalsData={goalsData}
+            currency={currency}
+            theme={theme}
+            loadingData={loadingData}
+            onNavigate={setActiveTab}
+            onRefresh={() => loadWorkspace()}
+            onUploadComplete={() => loadWorkspace()}
+          />
+        )}
+
         {activeTab === 'transactions' && (
           <TransactionsPanel
             transactionsData={transactionsData}
@@ -536,6 +717,21 @@ export default function App() {
         </button>
       )}
       </div>
+
+      <ProfileModal
+        open={showProfile}
+        initialSection={profileSection}
+        user={user}
+        onClose={() => setShowProfile(false)}
+        onUserUpdated={async (updatedUser) => {
+          setUser(updatedUser);
+          localStorage.setItem('finco_cached_user', JSON.stringify(updatedUser));
+          await loadWorkspace();
+        }}
+        onWorkspaceRestored={() => loadWorkspace()}
+        onLogout={handleLogout}
+        onLogoutAllDevices={handleLogoutAllDevices}
+      />
     </>
   );
 }
